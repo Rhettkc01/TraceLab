@@ -1,0 +1,79 @@
+name: Build TraceLab Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt networkx pyinstaller
+
+      - name: Build TraceLab.exe
+        run: |
+          python -m PyInstaller --noconfirm --onefile --windowed --name "TraceLab" --icon "icon.ico" --add-data "icon.png;." --add-data "icon.ico;." --add-data "profiles.json;." app.py
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TraceLab-Windows
+          path: dist/TraceLab.exe
+
+      - name: Attach TraceLab.exe to Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/TraceLab.exe
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt networkx pillow pyinstaller
+
+      - name: Build TraceLab.app
+        run: |
+          python3 -m PyInstaller --noconfirm --windowed --name "TraceLab" --icon "icon.png" --add-data "icon.png:." --add-data "icon.ico:." --add-data "profiles.json:." app.py
+
+      - name: Package TraceLab-macOS.zip
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent dist/TraceLab.app dist/TraceLab-macOS.zip
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TraceLab-macOS
+          path: dist/TraceLab-macOS.zip
+
+      - name: Attach TraceLab-macOS.zip to Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/TraceLab-macOS.zip
