@@ -1,0 +1,56 @@
+{
+  "Magnets - 4x2mm (Default)": {
+    "feature_mode": "magnets",
+    "magnet_diameter": 4.0,
+    "magnet_depth": 2.0,
+    "magnet_clearance": 0.2,
+    "edge_margin": 2.0,
+    "top_offset_pct": 10.0,
+    "thickness": 2.4
+  },
+  "Magnets - 6x2mm": {
+    "feature_mode": "magnets",
+    "magnet_diameter": 6.0,
+    "magnet_depth": 2.0,
+    "magnet_clearance": 0.2,
+    "edge_margin": 2.0,
+    "top_offset_pct": 12.0,
+    "thickness": 2.5
+  },
+  "Magnets - 8x3mm": {
+    "feature_mode": "magnets",
+    "magnet_diameter": 8.0,
+    "magnet_depth": 3.0,
+    "magnet_clearance": 0.2,
+    "edge_margin": 2.5,
+    "top_offset_pct": 15.0,
+    "thickness": 3.6
+  },
+  "Keychain - Standard 8mm Loop": {
+    "feature_mode": "keychain",
+    "loop_outer_d": 8.0,
+    "loop_hole_d": 4.0,
+    "loop_overlap": 1.5,
+    "thickness": 2.0
+  },
+  "Ornament - 12mm Hanging Loop": {
+    "feature_mode": "keychain",
+    "loop_outer_d": 12.0,
+    "loop_hole_d": 6.5,
+    "loop_overlap": 2.0,
+    "thickness": 2.0
+  },
+  "Stand - Tabletop Silhouette": {
+    "feature_mode": "stand",
+    "stand_depth": 14.0,
+    "stand_height": 3.0,
+    "stand_extra_width": 4.0,
+    "stand_embed": 0.6,
+    "thickness": 2.5
+  },
+  "Badge - 3mm Halo Plate": {
+    "feature_mode": "badge",
+    "badge_border": 3.0,
+    "thickness": 1.5
+  }
+}
