@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 import zipfile
 import cv2
 import numpy as np
@@ -315,6 +316,64 @@ def _combine_manifolds(manifolds):
         acc = acc + m
     return acc
 
+
+
+def extract_layer_height_from_3mf(filepath: str):
+    """
+    Read layer_height (in mm) from a slicer-exported .3mf file (Orca Slicer,
+    Bambu Studio, or PrusaSlicer). Returns float or None if not found.
+    """
+    if not filepath or not os.path.isfile(filepath):
+        return None
+    try:
+        with zipfile.ZipFile(filepath, "r") as zf:
+            names = zf.namelist()
+            # 1. Orca Slicer / Bambu Studio JSON config
+            if "Metadata/project_settings.config" in names:
+                try:
+                    cfg = json.loads(
+                        zf.read("Metadata/project_settings.config").decode("utf-8", errors="ignore")
+                    )
+                    raw_lh = cfg.get("layer_height")
+                    if isinstance(raw_lh, list) and raw_lh:
+                        raw_lh = raw_lh[0]
+                    if raw_lh is not None:
+                        val = float(raw_lh)
+                        if 0.02 <= val <= 1.5:
+                            return round(val, 4)
+                except Exception:
+                    pass
+
+            # 2. Orca / Bambu slice_info.config XML
+            if "Metadata/slice_info.config" in names:
+                try:
+                    xml_txt = zf.read("Metadata/slice_info.config").decode("utf-8", errors="ignore")
+                    m = re.search(
+                        r'key=["\']layer_height["\']\s+value=["\']([0-9.]+)["\']',
+                        xml_txt,
+                    )
+                    if m:
+                        val = float(m.group(1))
+                        if 0.02 <= val <= 1.5:
+                            return round(val, 4)
+                except Exception:
+                    pass
+
+            # 3. PrusaSlicer / SuperSlicer INI-style Metadata/*.config
+            for name in names:
+                if name.startswith("Metadata/") and name.endswith(".config"):
+                    try:
+                        txt = zf.read(name).decode("utf-8", errors="ignore")
+                        m = re.search(r"(?m)^\s*layer_height\s*=\s*([0-9.]+)", txt)
+                        if m:
+                            val = float(m.group(1))
+                            if 0.02 <= val <= 1.5:
+                                return round(val, 4)
+                    except Exception:
+                        pass
+    except Exception:
+        return None
+    return None
 
 
 def _write_slicer_3mf(
@@ -835,6 +894,10 @@ def export_multicolor_clipart_3mf(bgr_image: np.ndarray, filepath: str, cfg: dic
     base_h = cfg["thickness"]
     top_h = cfg["top_layer_height"]
     mirror_x = cfg["mirror_x"]
+    color_by_layer = bool(cfg.get("change_color_by_layer", False))
+    layer_h = max(0.02, float(cfg.get("layer_height", 0.20)))
+    # 3 layers thick per color tier so lower colors never show through
+    tier_h = round(3.0 * layer_h, 4)
 
     accent_cs_list = [
         _mask_to_cross_section(
@@ -842,6 +905,20 @@ def export_multicolor_clipart_3mf(bgr_image: np.ndarray, filepath: str, cfg: dic
         )
         for layer in color_layers[1:]
     ]
+
+    # When change_color_by_layer is enabled, each tier i (1..N-1) prints Color_{i+1}
+    # PLUS a flat support pedestal under all higher tiers (Color_{i+2}..Color_N) so
+    # higher tiers never print in mid-air and each Z-band uses only a single filament.
+    if color_by_layer and accent_cs_list:
+        tiered_cs_list = []
+        for idx in range(len(accent_cs_list)):
+            acc = None
+            for higher_cs in accent_cs_list[idx:]:
+                if higher_cs is not None:
+                    acc = higher_cs if acc is None else (acc + higher_cs)
+            tiered_cs_list.append(acc)
+    else:
+        tiered_cs_list = accent_cs_list
 
     color_buckets = [[] for _ in color_layers]
 
@@ -863,7 +940,7 @@ def export_multicolor_clipart_3mf(bgr_image: np.ndarray, filepath: str, cfg: dic
         ox, oy = col * cell, -row * cell
         color_buckets[0].append(base_piece.translate([ox, oy, 0]))
 
-        for idx, global_accent_cs in enumerate(accent_cs_list, start=1):
+        for idx, global_accent_cs in enumerate(tiered_cs_list, start=1):
             if global_accent_cs is None:
                 continue
             clipped = global_accent_cs ^ raw_base
@@ -875,7 +952,14 @@ def export_multicolor_clipart_3mf(bgr_image: np.ndarray, filepath: str, cfg: dic
                 accent_cs = accent_cs.mirror([1, 0])
             accent_cs = accent_cs.translate([-cx, -cy])
 
-            accent_piece = accent_cs.extrude(top_h).translate([ox, oy, base_h])
+            if color_by_layer:
+                z_start = base_h + (idx - 1) * tier_h
+                ext_h = tier_h
+            else:
+                z_start = base_h
+                ext_h = top_h
+
+            accent_piece = accent_cs.extrude(ext_h).translate([ox, oy, z_start])
             color_buckets[idx].append(accent_piece)
 
     parts = []
