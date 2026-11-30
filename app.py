@@ -1,10 +1,13 @@
 import json
+import re
 import sys
+import urllib.request
+import webbrowser
 from pathlib import Path
 import cv2
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QTimer, Qt, Signal
-from PySide6.QtGui import QAction, QIcon, QImage, QPainter, QPixmap
+from PySide6.QtCore import QPointF, QRectF, QThread, Qt, Signal
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
     QFormLayout, QFrame, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
@@ -17,6 +20,7 @@ from geometry_engine import (
     extract_characters,
     compute_preview_overlays,
     segment_colors_kmeans,
+    extract_layer_height_from_3mf,
     export_dxf,
     export_3d_stl,
     export_3d_3mf,
@@ -109,13 +113,94 @@ def get_profiles_path() -> Path:
     return Path(__file__).resolve().parent / "profiles.json"
 
 
+
+APP_VERSION = "1.0.2"
+GITHUB_REPO = "Rhettkc01/TraceLab"
+
+
+def get_app_version() -> str:
+    """Return bundled version.txt if stamped by CI, otherwise APP_VERSION."""
+    try:
+        vfile = get_resource_path("version.txt")
+        if vfile.exists():
+            txt = vfile.read_text(encoding="utf-8").strip().lstrip("vV")
+            if txt:
+                return txt
+    except Exception:
+        pass
+    return APP_VERSION
+
+
+def _parse_version(ver_str: str):
+    """Convert 'v1.0.3' or '1.0.3' into a comparable tuple of ints (1, 0, 3)."""
+    nums = [int(n) for n in re.findall(r"\d+", ver_str or "")]
+    return tuple(nums) if nums else (0,)
+
+
+class UpdateChecker(QThread):
+    """Checks GitHub Releases in the background without blocking startup."""
+    updateAvailable = Signal(str, str, str)  # (latest_tag, download_url, release_url)
+
+    def __init__(self, current_version: str, repo: str = GITHUB_REPO, parent=None):
+        super().__init__(parent)
+        self.current_version = current_version
+        self.repo = repo
+
+    def run(self):
+        api_url = f"https://api.github.com/repos/{self.repo}/releases/latest"
+        req = urllib.request.Request(
+            api_url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "TraceLab-Updater",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return
+
+        latest_tag = str(data.get("tag_name", "")).strip()
+        if not latest_tag:
+            return
+        if _parse_version(latest_tag) <= _parse_version(self.current_version):
+            return
+
+        release_url = str(
+            data.get("html_url") or f"https://github.com/{self.repo}/releases/latest"
+        )
+        download_url = release_url
+
+        assets = data.get("assets") or []
+        if sys.platform.startswith("win"):
+            for asset in assets:
+                name = str(asset.get("name", "")).lower()
+                if name.endswith(".exe"):
+                    download_url = str(asset.get("browser_download_url") or release_url)
+                    break
+        elif sys.platform == "darwin":
+            for asset in assets:
+                name = str(asset.get("name", "")).lower()
+                if ("mac" in name or "darwin" in name) and (
+                    name.endswith(".zip") or name.endswith(".dmg")
+                ):
+                    download_url = str(asset.get("browser_download_url") or release_url)
+                    break
+
+        self.updateAvailable.emit(latest_tag, download_url, release_url)
+
+
 class ZoomablePreview(QWidget):
     """
     Fixed-layout preview canvas that never pushes other UI controls off-screen.
     Supports mouse-wheel zoom (centered on cursor), middle-drag or Shift+drag pan,
-    double-click to reset view, and accurate image-space click reporting.
+    double-click to reset view, accurate image-space click reporting, and an
+    interactive X/Y dimension bounding frame with draggable corner handles.
     """
     imageClicked = Signal(int, int, object)
+    sizeDragging = Signal(float)
+    sizeDragged = Signal(float)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -131,11 +216,40 @@ class ZoomablePreview(QWidget):
         self._pan_start = QPointF(0.0, 0.0)
         self._pan_origin = QPointF(0.0, 0.0)
 
+        # Traced bounding box in image pixel coords + physical mm dimensions
+        self._bbox_img = None  # QRectF(u0, v0, w_px, h_px)
+        self._size_x_mm = 0.0
+        self._size_y_mm = 0.0
+        self._target_size_mm = 45.0
+        self._min_target_mm = 20.0
+        self._max_target_mm = 200.0
+
+        # Corner-handle drag state
+        self._resizing_corner = None  # "tl", "tr", "bl", "br"
+        self._resize_start_target = 45.0
+        self._resize_preview_target = 45.0
+
     def set_pixmap(self, pixmap: QPixmap, reset_view: bool = False):
         self._pixmap = pixmap
         if reset_view:
             self._zoom = 1.0
             self._pan = QPointF(0.0, 0.0)
+        self.update()
+
+    def set_size_frame(
+        self,
+        bbox_img,
+        size_x_mm: float,
+        size_y_mm: float,
+        target_size_mm: float,
+    ):
+        """Update the traced object's image bounding box and X/Y dimensions in mm."""
+        self._bbox_img = bbox_img
+        self._size_x_mm = float(size_x_mm)
+        self._size_y_mm = float(size_y_mm)
+        self._target_size_mm = float(target_size_mm)
+        if self._resizing_corner is None:
+            self._resize_preview_target = float(target_size_mm)
         self.update()
 
     def reset_view(self):
@@ -161,12 +275,65 @@ class ZoomablePreview(QWidget):
         y = (wh - dh) / 2.0 + self._pan.y()
         return QRectF(x, y, dw, dh)
 
+    def _get_frame_screen_rect(self) -> QRectF:
+        """Return the active X/Y bounding box in widget screen coordinates."""
+        if (
+            self._pixmap is None
+            or self._pixmap.isNull()
+            or self._bbox_img is None
+            or self._bbox_img.width() <= 0
+            or self._bbox_img.height() <= 0
+        ):
+            return QRectF()
+
+        draw_rect = self._get_draw_rect()
+        if draw_rect.width() <= 0 or draw_rect.height() <= 0:
+            return QRectF()
+
+        pw = float(self._pixmap.width())
+        ph = float(self._pixmap.height())
+        sx = draw_rect.width() / pw
+        sy = draw_rect.height() / ph
+
+        bx = draw_rect.x() + self._bbox_img.x() * sx
+        by = draw_rect.y() + self._bbox_img.y() * sy
+        bw = self._bbox_img.width() * sx
+        bh = self._bbox_img.height() * sy
+
+        # While dragging a corner handle, scale the frame smoothly around its center
+        if self._resizing_corner is not None and self._target_size_mm > 0:
+            ratio = self._resize_preview_target / self._target_size_mm
+            cx = bx + bw / 2.0
+            cy = by + bh / 2.0
+            bw *= ratio
+            bh *= ratio
+            bx = cx - bw / 2.0
+            by = cy - bh / 2.0
+
+        return QRectF(bx, by, bw, bh)
+
+    def _corner_handles(self, frame_rect: QRectF) -> dict:
+        if frame_rect.isNull() or frame_rect.width() <= 0 or frame_rect.height() <= 0:
+            return {}
+        hs = 10.0
+        half = hs / 2.0
+        return {
+            "tl": QRectF(frame_rect.left() - half, frame_rect.top() - half, hs, hs),
+            "tr": QRectF(frame_rect.right() - half, frame_rect.top() - half, hs, hs),
+            "bl": QRectF(frame_rect.left() - half, frame_rect.bottom() - half, hs, hs),
+            "br": QRectF(frame_rect.right() - half, frame_rect.bottom() - half, hs, hs),
+        }
+
+    def _hit_corner(self, pos: QPointF):
+        frame_rect = self._get_frame_screen_rect()
+        for key, hrect in self._corner_handles(frame_rect).items():
+            if hrect.adjusted(-4, -4, 4, 4).contains(pos):
+                return key
+        return None
+
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), Qt.black if self._pixmap else Qt.darkGray)
-        painter.fillRect(self.rect(), self.palette().window())
-        painter.fillRect(self.rect(), Qt.GlobalColor.black)
-        painter.fillRect(self.rect(), "#1e1e1e")
+        painter.fillRect(self.rect(), QColor("#1e1e1e"))
 
         if self._pixmap is None or self._pixmap.isNull():
             painter.setPen(Qt.lightGray)
@@ -176,6 +343,64 @@ class ZoomablePreview(QWidget):
         painter.setRenderHint(QPainter.SmoothPixmapTransform, self._zoom < 3.0)
         rect = self._get_draw_rect()
         painter.drawPixmap(rect, self._pixmap, QRectF(self._pixmap.rect()))
+
+        # Draw interactive X/Y dimension frame + corner handles
+        frame_rect = self._get_frame_screen_rect()
+        if not frame_rect.isNull() and frame_rect.width() > 4 and frame_rect.height() > 4:
+            painter.setRenderHint(QPainter.Antialiasing, True)
+
+            ratio = 1.0
+            if self._resizing_corner is not None and self._target_size_mm > 0:
+                ratio = self._resize_preview_target / self._target_size_mm
+            disp_x = self._size_x_mm * ratio
+            disp_y = self._size_y_mm * ratio
+
+            # Dashed bounding box
+            frame_pen = QPen(QColor("#10b981"), 1.6, Qt.DashLine)
+            painter.setPen(frame_pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(frame_rect)
+
+            # Corner drag handles
+            handle_pen = QPen(QColor("#ffffff"), 1.4)
+            handle_brush = QColor("#16a34a")
+            painter.setPen(handle_pen)
+            painter.setBrush(handle_brush)
+            for hrect in self._corner_handles(frame_rect).values():
+                painter.drawRect(hrect)
+
+            # Dimension pills for X and Y axes
+            font = QFont(self.font())
+            font.setPointSize(9)
+            font.setBold(True)
+            painter.setFont(font)
+            fm = painter.fontMetrics()
+
+            def draw_pill(text: str, cx: float, cy: float):
+                tw = fm.horizontalAdvance(text) + 12
+                th = fm.height() + 6
+                px = max(6.0, min(float(self.width()) - tw - 6.0, cx - tw / 2.0))
+                py = max(6.0, min(float(self.height()) - th - 6.0, cy - th / 2.0))
+                pill = QRectF(px, py, tw, th)
+                painter.setPen(QPen(QColor("#10b981"), 1.2))
+                painter.setBrush(QColor(15, 23, 42, 225))
+                painter.drawRoundedRect(pill, 4.0, 4.0)
+                painter.setPen(QColor("#ecfdf5"))
+                painter.drawText(pill, Qt.AlignCenter, text)
+
+            # X label centered along top edge of frame
+            x_label_y = frame_rect.top() - 15.0
+            if x_label_y < 14.0:
+                x_label_y = frame_rect.top() + 16.0
+            draw_pill(f"X: {disp_x:.1f} mm", frame_rect.center().x(), x_label_y)
+
+            # Y label centered along right edge of frame (or left if near right border)
+            y_text = f"Y: {disp_y:.1f} mm"
+            y_half_w = (fm.horizontalAdvance(y_text) + 12) / 2.0
+            y_label_x = frame_rect.right() + y_half_w + 8.0
+            if y_label_x + y_half_w > self.width() - 6.0:
+                y_label_x = frame_rect.left() - y_half_w - 8.0
+            draw_pill(y_text, y_label_x, frame_rect.center().y())
 
     def wheelEvent(self, event):
         if self._pixmap is None or self._pixmap.isNull():
@@ -189,7 +414,6 @@ class ZoomablePreview(QWidget):
             return
 
         cursor = event.position()
-        # Normalized position inside image before zoom
         rel_x = (cursor.x() - old_rect.x()) / old_rect.width()
         rel_y = (cursor.y() - old_rect.y()) / old_rect.height()
 
@@ -199,7 +423,6 @@ class ZoomablePreview(QWidget):
             return
         self._zoom = new_zoom
 
-        # Recompute pan so the pixel under the cursor stays under the cursor
         new_rect = self._get_draw_rect()
         target_x = cursor.x() - rel_x * new_rect.width()
         target_y = cursor.y() - rel_y * new_rect.height()
@@ -216,7 +439,18 @@ class ZoomablePreview(QWidget):
         if self._pixmap is None or self._pixmap.isNull():
             return
 
-        # Middle-click or Shift+Left-click pans the canvas
+        # 1. Check corner drag handles first (Left-click on corner resizes object)
+        if event.button() == Qt.LeftButton and not (event.modifiers() & Qt.ShiftModifier):
+            corner = self._hit_corner(event.position())
+            if corner is not None and self._target_size_mm > 0:
+                self._resizing_corner = corner
+                self._resize_start_target = self._target_size_mm
+                self._resize_preview_target = self._target_size_mm
+                self.update()
+                event.accept()
+                return
+
+        # 2. Middle-click or Shift+Left-click pans the canvas
         if event.button() == Qt.MiddleButton or (
             event.button() == Qt.LeftButton and (event.modifiers() & Qt.ShiftModifier)
         ):
@@ -227,6 +461,7 @@ class ZoomablePreview(QWidget):
             event.accept()
             return
 
+        # 3. Normal Left/Right click inside image reports keep/remove pixel coordinate
         if event.button() in (Qt.LeftButton, Qt.RightButton):
             rect = self._get_draw_rect()
             pos = event.position()
@@ -239,13 +474,67 @@ class ZoomablePreview(QWidget):
                 event.accept()
 
     def mouseMoveEvent(self, event):
+        if self._resizing_corner is not None:
+            draw_rect = self._get_draw_rect()
+            if (
+                not draw_rect.isNull()
+                and draw_rect.width() > 0
+                and draw_rect.height() > 0
+                and self._bbox_img is not None
+                and self._pixmap is not None
+            ):
+                pw = float(self._pixmap.width())
+                ph = float(self._pixmap.height())
+                sx = draw_rect.width() / pw
+                sy = draw_rect.height() / ph
+
+                cx = draw_rect.x() + self._bbox_img.center().x() * sx
+                cy = draw_rect.y() + self._bbox_img.center().y() * sy
+                hw = max(4.0, (self._bbox_img.width() * sx) / 2.0)
+                hh = max(4.0, (self._bbox_img.height() * sy) / 2.0)
+
+                dx = abs(event.position().x() - cx)
+                dy = abs(event.position().y() - cy)
+                ratio = (dx * hw + dy * hh) / (hw * hw + hh * hh)
+                new_size = round(
+                    max(
+                        self._min_target_mm,
+                        min(self._max_target_mm, self._resize_start_target * ratio),
+                    ),
+                    1,
+                )
+                self._resize_preview_target = new_size
+                self.sizeDragging.emit(new_size)
+                self.update()
+            event.accept()
+            return
+
         if self._panning:
             delta = event.position() - self._pan_start
             self._pan = self._pan_origin + delta
             self.update()
             event.accept()
+            return
+
+        # Update hover cursor when over a corner drag handle
+        corner = self._hit_corner(event.position())
+        if corner in ("tl", "br"):
+            self.setCursor(Qt.SizeFDiagCursor)
+        elif corner in ("tr", "bl"):
+            self.setCursor(Qt.SizeBDiagCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
 
     def mouseReleaseEvent(self, event):
+        if self._resizing_corner is not None:
+            final_size = self._resize_preview_target
+            self._resizing_corner = None
+            self.setCursor(Qt.ArrowCursor)
+            self.update()
+            self.sizeDragged.emit(final_size)
+            event.accept()
+            return
+
         if self._panning:
             self._panning = False
             self.setCursor(Qt.ArrowCursor)
@@ -255,7 +544,11 @@ class ZoomablePreview(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("TraceLab")
+        self.app_version = get_app_version()
+        self.setWindowTitle(f"TraceLab v{self.app_version}")
+        self._update_download_url = ""
+        self._update_release_url = ""
+        self._update_tag = ""
         self.resize(1220, 820)
 
         self.raw_bgr = None
@@ -265,9 +558,6 @@ class MainWindow(QMainWindow):
         self.template_3mf_path = ""
         self.binary_mask = None
         self.characters = []
-        self.cap = None
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.update_webcam_frame)
         self._loading_profile = False
 
         self.profiles_path = get_profiles_path()
@@ -292,7 +582,7 @@ class MainWindow(QMainWindow):
         tb_layout.setContentsMargins(8, 5, 8, 5)
         tb_layout.setSpacing(8)
 
-        # Source buttons: Load Image + optional Webcam toggle
+        # Source button: Load Image
         btn_load = QPushButton("Load Image...")
         btn_load.setStyleSheet(
             "QPushButton { background-color: #3a3a3a; color: white; padding: 5px 12px; border-radius: 3px; }"
@@ -300,25 +590,6 @@ class MainWindow(QMainWindow):
         )
         btn_load.clicked.connect(self.load_image)
         tb_layout.addWidget(btn_load)
-
-        self.btn_cam = QPushButton("Webcam")
-        self.btn_cam.setCheckable(True)
-        self.btn_cam.setToolTip("Toggle webcam capture")
-        self.btn_cam.setStyleSheet(
-            "QPushButton { background-color: #3a3a3a; color: #ddd; padding: 5px 10px; border-radius: 3px; }"
-            "QPushButton:checked { background-color: #16a34a; color: white; }"
-            "QPushButton:hover { background-color: #4a4a4a; }"
-        )
-        self.btn_cam.clicked.connect(self.toggle_webcam)
-        tb_layout.addWidget(self.btn_cam)
-
-        self.btn_snap = QPushButton("Snap")
-        self.btn_snap.setVisible(False)
-        self.btn_snap.setStyleSheet(
-            "QPushButton { background-color: #d97706; color: white; padding: 5px 10px; border-radius: 3px; }"
-        )
-        self.btn_snap.clicked.connect(self.snap_photo)
-        tb_layout.addWidget(self.btn_snap)
 
         # Download / Export Dropdown Button (Orca Slicer style)
         self.btn_export = QToolButton()
@@ -332,9 +603,9 @@ class MainWindow(QMainWindow):
             "QToolButton::menu-indicator { subcontrol-position: right center; right: 6px; }"
         )
         export_menu = QMenu(self.btn_export)
-        act_3mf_color = QAction("Export 3MF (Color Clip-Art / K-Means)...", self)
+        act_3mf_color = QAction("Multicolor .3mf", self)
         act_3mf_color.triggered.connect(self.save_clipart_3mf)
-        act_3mf_layer = QAction("Export 3MF (1 or 2 Color Layered)...", self)
+        act_3mf_layer = QAction("Background Color .3mf", self)
         act_3mf_layer.triggered.connect(self.save_3mf)
         act_stl = QAction("Export 3D STL...", self)
         act_stl.triggered.connect(self.save_stl)
@@ -360,7 +631,7 @@ class MainWindow(QMainWindow):
         self.cmb_preview = QComboBox()
         self.cmb_preview.addItems([
             "Live Trace + Feature Overlay",
-            "K-Means Color Preview",
+            "Multicolor Preview",
         ])
         self.cmb_preview.currentIndexChanged.connect(self.refresh_preview)
         tb_layout.addWidget(self.cmb_preview)
@@ -376,6 +647,18 @@ class MainWindow(QMainWindow):
         tb_layout.addWidget(self.btn_reset_zoom)
 
         tb_layout.addStretch()
+
+        self.btn_update = QPushButton("Update Available")
+        self.btn_update.setVisible(False)
+        self.btn_update.setCursor(Qt.PointingHandCursor)
+        self.btn_update.setStyleSheet(
+            "QPushButton { background-color: #2563eb; color: white; font-weight: bold; "
+            "padding: 4px 10px; border-radius: 3px; }"
+            "QPushButton:hover { background-color: #1d4ed8; }"
+        )
+        self.btn_update.clicked.connect(self.open_update_download)
+        tb_layout.addWidget(self.btn_update)
+
         self.lbl_status = QLabel("Ready")
         tb_layout.addWidget(self.lbl_status)
 
@@ -469,10 +752,32 @@ class MainWindow(QMainWindow):
         self.spn_colors.setValue(3)
         self.spn_colors.valueChanged.connect(self.refresh_preview)
 
+        self.chk_color_by_layer = QCheckBox("Change color by layer")
+        self.chk_color_by_layer.setChecked(False)
+        self.chk_color_by_layer.setToolTip(
+            "Stack each color on its own Z tier (3 layers thick per color) so the printer "
+            "only swaps filament once per color instead of every layer."
+        )
+        self.chk_color_by_layer.stateChanged.connect(self._toggle_color_by_layer_inputs)
+
+        self.spn_layer_height = self._spin(0.04, 1.00, 0.20, 0.02)
+        self.spn_layer_height.setDecimals(2)
+        self.spn_layer_height.setEnabled(False)
+        self.spn_layer_height.setToolTip(
+            "Layer height in mm (auto-filled when a .3mf template is loaded, or enter manually)."
+        )
+        self.spn_layer_height.valueChanged.connect(self._update_layer_tier_label)
+
+        self.lbl_layer_tier_info = QLabel("3 layers/color = 0.60 mm per color tier")
+        self.lbl_layer_tier_info.setStyleSheet("color: #9ca3af; font-size: 11px;")
+
         multi_form.addRow(self.chk_top_layer)
         multi_form.addRow("Top color height (mm):", self.spn_top_h)
         multi_form.addRow("Top color inset (mm):", self.spn_inset)
         multi_form.addRow("Clip-art colors (1-5):", self.spn_colors)
+        multi_form.addRow(self.chk_color_by_layer)
+        multi_form.addRow("Layer height (mm):", self.spn_layer_height)
+        multi_form.addRow("", self.lbl_layer_tier_info)
 
         # Printer/Filament .3mf template inside Multicolor tab
         tpl_row = QHBoxLayout()
@@ -589,6 +894,8 @@ class MainWindow(QMainWindow):
 
         self.preview_canvas = ZoomablePreview()
         self.preview_canvas.imageClicked.connect(self._on_canvas_click)
+        self.preview_canvas.sizeDragging.connect(self._on_canvas_size_dragging)
+        self.preview_canvas.sizeDragged.connect(self._on_canvas_size_dragged)
         right_col.addWidget(self.preview_canvas, 1)
 
         self.lbl_click_hint = QLabel(
@@ -598,6 +905,30 @@ class MainWindow(QMainWindow):
         right_col.addWidget(self.lbl_click_hint)
 
         self._populate_profile_dropdown()
+        self._start_update_check()
+
+    def _start_update_check(self):
+        self._update_thread = UpdateChecker(self.app_version, GITHUB_REPO, self)
+        self._update_thread.updateAvailable.connect(self._on_update_available)
+        self._update_thread.start()
+
+    def _on_update_available(self, latest_tag: str, download_url: str, release_url: str):
+        self._update_tag = latest_tag
+        self._update_download_url = download_url
+        self._update_release_url = release_url
+        self.btn_update.setText(f"Update {latest_tag}")
+        self.btn_update.setToolTip(
+            f"New version {latest_tag} is available (you have v{self.app_version}). "
+            "Click to download."
+        )
+        self.btn_update.setVisible(True)
+
+    def open_update_download(self):
+        url = self._update_download_url or self._update_release_url
+        if not url:
+            return
+        webbrowser.open(url)
+        self.lbl_status.setText(f"Downloading {self._update_tag} in browser...")
 
     def _spin(self, mn, mx, val, step):
         s = QDoubleSpinBox()
@@ -765,12 +1096,28 @@ class MainWindow(QMainWindow):
         self.spn_inset.setEnabled(enabled)
         self.refresh_preview()
 
+    def _toggle_color_by_layer_inputs(self):
+        enabled = self.chk_color_by_layer.isChecked()
+        self.spn_layer_height.setEnabled(enabled)
+        self._update_layer_tier_label()
+        self.refresh_preview()
+
+    def _update_layer_tier_label(self, source_note: str = ""):
+        lh = self.spn_layer_height.value()
+        tier_mm = 3.0 * lh
+        suffix = f" ({source_note})" if source_note else ""
+        self.lbl_layer_tier_info.setText(
+            f"3 layers/color = {tier_mm:.2f} mm per color tier{suffix}"
+        )
+
     def _current_cfg(self):
         _, mode_key = FEATURE_MODES[self.cmb_feature.currentIndex()]
         return {
             "feature_mode": mode_key,
             "enable_top_layer": self.chk_top_layer.isChecked(),
             "num_colors": self.spn_colors.value(),
+            "change_color_by_layer": self.chk_color_by_layer.isChecked(),
+            "layer_height": self.spn_layer_height.value(),
             "despeckle": self.sld_despeckle.value(),
             "detail_level": self.sld_detail.value(),
             "keep_pts": list(self.keep_pts),
@@ -808,61 +1155,67 @@ class MainWindow(QMainWindow):
         self.template_3mf_path = path
         self.lbl_template.setText(Path(path).name)
         self.lbl_template.setToolTip(path)
-        self.lbl_status.setText(f"Template loaded: {Path(path).name}")
+        lh = extract_layer_height_from_3mf(path)
+        if lh is not None:
+            self.spn_layer_height.blockSignals(True)
+            self.spn_layer_height.setValue(lh)
+            self.spn_layer_height.blockSignals(False)
+            self._update_layer_tier_label("from .3mf")
+            self.lbl_status.setText(
+                f"Template loaded: {Path(path).name} (layer height: {lh:.2f} mm)"
+            )
+        else:
+            self.lbl_status.setText(f"Template loaded: {Path(path).name}")
 
     def clear_template_3mf(self):
         self.template_3mf_path = ""
         self.lbl_template.setText("None")
         self.lbl_template.setToolTip("")
 
+    def _has_multiple_colors(self, bgr: np.ndarray) -> bool:
+        """Return True when the loaded image contains more than one distinct foreground color."""
+        if bgr is None or bgr.size == 0:
+            return False
+        # Fast check: if image has noticeable color saturation or multiple foreground color clusters
+        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+        sat_ratio = float(np.mean(hsv[:, :, 1] > 35))
+        if sat_ratio < 0.005:
+            return False
+        cfg = self._current_cfg()
+        try:
+            _, layers, _ = segment_colors_kmeans(
+                bgr,
+                num_colors=cfg["num_colors"],
+                despeckle=cfg["despeckle"],
+            )
+            return len(layers) > 1
+        except Exception:
+            return False
+
     def load_image(self):
-        self.stop_webcam()
         path, _ = QFileDialog.getOpenFileName(
             self, "Open Image", "", "Images (*.png *.jpg *.jpeg *.bmp)"
         )
         if not path:
             return
+        img = cv2.imread(path)
+        if img is None:
+            QMessageBox.warning(self, "Load Image", "Could not read the selected image.")
+            return
         self.source_stem = Path(path).stem
         self.keep_pts = []
         self.drop_pts = []
-        self.raw_bgr = cv2.imread(path)
+        self.raw_bgr = img
         self.preview_canvas.reset_view()
-        self.reprocess()
 
-    def toggle_webcam(self):
-        if self.cap is not None:
-            self.stop_webcam()
-        else:
-            self.cap = cv2.VideoCapture(0)
-            if not self.cap.isOpened():
-                QMessageBox.warning(self, "Webcam", "Could not open webcam.")
-                self.cap = None
-                self.btn_cam.setChecked(False)
-                return
-            self.btn_cam.setChecked(True)
-            self.btn_snap.setVisible(True)
-            self.timer.start(30)
+        # Default to Multicolor Preview + Multicolor side tab when multiple colors are detected
+        is_multi = self._has_multiple_colors(self.raw_bgr)
+        target_view = 1 if is_multi else 0
+        self.cmb_preview.blockSignals(True)
+        self.cmb_preview.setCurrentIndex(target_view)
+        self.cmb_preview.blockSignals(False)
+        self.settings_tabs.setCurrentIndex(2 if is_multi else 0)
 
-    def stop_webcam(self):
-        self.timer.stop()
-        if self.cap is not None:
-            self.cap.release()
-            self.cap = None
-        self.btn_cam.setChecked(False)
-        self.btn_snap.setVisible(False)
-
-    def update_webcam_frame(self):
-        ret, frame = self.cap.read()
-        if ret:
-            self.raw_bgr = frame
-            self._show_bgr(frame)
-
-    def snap_photo(self):
-        self.stop_webcam()
-        self.source_stem = "webcam_trace"
-        self.keep_pts = []
-        self.drop_pts = []
-        self.preview_canvas.reset_view()
         self.reprocess()
 
     def reprocess(self):
@@ -889,23 +1242,37 @@ class MainWindow(QMainWindow):
         cfg = self._current_cfg()
 
         if self.cmb_preview.currentIndex() == 1:
-            _, layers, preview_bgr = segment_colors_kmeans(
+            combined_mask, layers, preview_bgr = segment_colors_kmeans(
                 self.raw_bgr,
                 num_colors=cfg["num_colors"],
                 despeckle=cfg["despeckle"],
                 keep_pts=self.keep_pts,
                 drop_pts=self.drop_pts,
             )
+            mc_chars = extract_characters(
+                combined_mask,
+                detail_level=cfg["detail_level"],
+                smooth_curves=cfg["smooth_curves"],
+            )[:18]
+            self._update_preview_dimensions(mc_chars, preview_bgr.shape[0], cfg["target_size"])
             for px, py in self.keep_pts:
                 cv2.circle(preview_bgr, (int(px), int(py)), 6, (0, 255, 0), 2)
             for px, py in self.drop_pts:
                 cv2.circle(preview_bgr, (int(px), int(py)), 6, (0, 0, 255), 2)
-            self.lbl_status.setText(f"Detected {len(layers)} foreground colors")
+            if cfg.get("change_color_by_layer") and len(layers) > 1:
+                tier_mm = 3.0 * cfg.get("layer_height", 0.20)
+                total_h = cfg["thickness"] + (len(layers) - 1) * tier_mm
+                self.lbl_status.setText(
+                    f"Detected {len(layers)} colors | {len(layers)} Z-tiers ({total_h:.2f} mm tall)"
+                )
+            else:
+                self.lbl_status.setText(f"Detected {len(layers)} foreground colors")
             self._show_bgr(preview_bgr)
             return
 
         vis = cv2.cvtColor(self.binary_mask, cv2.COLOR_GRAY2BGR)
         h_img = vis.shape[0]
+        self._update_preview_dimensions(self.characters[:18], h_img, cfg["target_size"])
 
         for ch in self.characters:
             outer_px = np.array(
@@ -940,6 +1307,33 @@ class MainWindow(QMainWindow):
             self.lbl_status.setText(f"{len(self.characters)} shapes traced")
 
         self._show_bgr(vis)
+
+    def _update_preview_dimensions(self, chars, img_height: int, target_size_mm: float):
+        if not chars:
+            self.preview_canvas.set_size_frame(None, 0.0, 0.0, target_size_mm)
+            return
+        max_h = max(c["height"] for c in chars)
+        scale = target_size_mm / max(1.0, max_h)
+        u0 = min(x for c in chars for (x, _) in c["outer"])
+        u1 = max(x for c in chars for (x, _) in c["outer"])
+        v0 = min(img_height - y for c in chars for (_, y) in c["outer"])
+        v1 = max(img_height - y for c in chars for (_, y) in c["outer"])
+        w_px = max(1.0, float(u1 - u0))
+        h_px = max(1.0, float(v1 - v0))
+        self.preview_canvas.set_size_frame(
+            QRectF(float(u0), float(v0), w_px, h_px),
+            w_px * scale,
+            h_px * scale,
+            target_size_mm,
+        )
+
+    def _on_canvas_size_dragging(self, new_size: float):
+        self.spn_size.blockSignals(True)
+        self.spn_size.setValue(new_size)
+        self.spn_size.blockSignals(False)
+
+    def _on_canvas_size_dragged(self, final_size: float):
+        self.spn_size.setValue(final_size)
 
     def reset_clicks(self):
         self.keep_pts = []
